@@ -718,9 +718,11 @@ class MegatronEngine(BaseEngine):
         chunks = self.module if isinstance(self.module, list) else [self.module]
         for chunk_idx, chunk in enumerate(chunks):
             # nn.Module.buffers() is a method; Megatron's DDP shadows it with a list. Only the
-            # list form holds the contiguous grad buffers we want.
+            # list form holds the contiguous grad buffers we want. Expert-parallel grads
+            # (DDP's expert_parallel_buffers) are deliberately not scanned: on MoE models they
+            # are most of the gradients, so checking them would add a full extra pass.
             buffers = getattr(chunk, "buffers", None)
-            if isinstance(buffers, (list, tuple)) and buffers:
+            if isinstance(buffers, list | tuple) and buffers:
                 for buf_idx, buf in enumerate(buffers):
                     data = getattr(buf, "grad_data", None)
                     if data is None or data.numel() == 0:
@@ -790,8 +792,7 @@ class MegatronEngine(BaseEngine):
             # would silently stop training, so escalate once it stops looking transient.
             self._nonfinite_skips += 1
             logger.warning(
-                "[nonfinite-grad] optimizer step skipped (non-finite grads); "
-                "consecutive skips=%d/%d",
+                "[nonfinite-grad] optimizer step skipped (non-finite grads); consecutive skips=%d/%d",
                 self._nonfinite_skips,
                 self._MAX_CONSECUTIVE_NONFINITE_SKIPS,
             )
