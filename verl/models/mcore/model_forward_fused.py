@@ -56,11 +56,22 @@ def _supports_output_processor_hook(patching_model: torch.nn.Module) -> bool:
     introduced in Megatron Core 0.18.0. Models without this contract fall back
     to the legacy ``forward`` monkey patch.
 
+    A ``forward`` override that takes ``**kwargs`` (e.g. Megatron-Bridge's Qwen3.5 hybrid language
+    model) is taken to pass them on, so the check continues with its base class.
+
     TODO: Remove this check and the legacy patch once all supported Megatron
     stacks require Megatron Core 0.18.0 or newer.
     """
-    parameters = inspect.signature(patching_model.forward).parameters
-    return {"output_processor", "output_processor_context"}.issubset(parameters)
+    for cls in type(patching_model).__mro__:
+        forward = vars(cls).get("forward")
+        if forward is None:
+            continue
+        parameters = inspect.signature(forward).parameters
+        if {"output_processor", "output_processor_context"}.issubset(parameters):
+            return True
+        if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+            return False
+    return False
 
 
 def _resolve_fused_forward_mode(patching_model: torch.nn.Module) -> str:
