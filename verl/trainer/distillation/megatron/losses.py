@@ -35,7 +35,10 @@ def vocab_parallel_log_softmax(
     4. Exponentiates the shifted logits
     5. Computes the sum of exponentiated shifted logits across all partitions
     """
-    from megatron.core.fusions.fused_cross_entropy import calculate_logits_max
+    try:
+        from megatron.core.ops.loss.fused_cross_entropy import calculate_logits_max
+    except ImportError:  # Megatron-Core < 0.21
+        from megatron.core.fusions.fused_cross_entropy import calculate_logits_max
     from megatron.core.parallel_state import get_tensor_model_parallel_group
 
     # seq_len, batch_size, top_k = target_topk_logps.size()
