@@ -178,6 +178,7 @@ def get_num_layers_to_build(config: TransformerConfig, vp_stage: int | None = No
     return num_layers_to_build
 
 
+# From verl-project/verl#8795 (as of 2026-12-02).
 def _hybrid_main_layer_pattern(tf_config) -> str | None:
     """Decoder part of a Megatron-Core hybrid ``hybrid_layer_pattern`` (pipe separators and MTP suffix removed).
 
@@ -191,6 +192,7 @@ def _hybrid_main_layer_pattern(tf_config) -> str | None:
 
 
 def is_moe_layer(tf_config, layer_idx):
+    # From verl-project/verl#8795 (as of 2026-12-02).
     hybrid_pattern = _hybrid_main_layer_pattern(tf_config)
     if hybrid_pattern is not None:
         return 0 <= layer_idx < len(hybrid_pattern) and hybrid_pattern[layer_idx] == "E"

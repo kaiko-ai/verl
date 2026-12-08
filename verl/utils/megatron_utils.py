@@ -385,6 +385,7 @@ def make_megatron_module(
     return model, tf_config
 
 
+# From verl-project/verl#8795 (as of 2026-12-02).
 def _mcore_fsdp_wrapper_types() -> tuple:
     """Megatron-FSDP wrapper classes usable in ``isinstance``.
 

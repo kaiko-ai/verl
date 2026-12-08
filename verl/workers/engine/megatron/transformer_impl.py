@@ -507,6 +507,7 @@ class MegatronEngine(BaseEngine):
 
         return module
 
+    # From verl-project/verl#8795 (as of 2026-12-02).
     def _maybe_set_dsv4_hybrid_pipeline_layout(self, provider, provider_overrides) -> None:
         """Derive the PP layout of a DeepSeek-V4 hybrid model when none is given.
 
@@ -562,6 +563,7 @@ class MegatronEngine(BaseEngine):
 
         from verl.models.mcore.model_forward_fused import patch_fused_forward
 
+        # From verl-project/verl#8795 (as of 2026-12-02).
         patched = [
             patch_fused_forward(model, self.model_config, engine_config=self.engine_config) for model in self.module
         ]

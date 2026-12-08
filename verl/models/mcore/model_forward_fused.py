@@ -215,6 +215,7 @@ def fused_output_processor(
     return output
 
 
+# From verl-project/verl#8795 (as of 2026-12-02).
 def _get_patching_model(model: torch.nn.Module):
     model = unwrap_model(model)
     # GPTModel, or any language model exposing Megatron's output-processor hook (e.g. HybridModel, which
@@ -326,6 +327,7 @@ def patch_fused_forward(
     assert version.parse(mcore.__version__) >= version.parse("0.13.0"), (
         "Fused forward patching requires mecore >= 0.13.0"
     )
+    # From verl-project/verl#8795 (as of 2026-12-02).
     if not isinstance(model, GPTModel):
         print(f"Model {model.__class__.__name__} lacks the output-processor hook; the legacy fused forward is GPT-only")
         return False

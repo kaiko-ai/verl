@@ -117,6 +117,8 @@ router replay:
   that tuple without changing the tensor-only behavior used by existing
   models.
 
+.. From verl-project/verl#8795 (as of 2026-12-02).
+
 Megatron-Core dev and Megatron-Bridge 0.7
 -----------------------------------------
 

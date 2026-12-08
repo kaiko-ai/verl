@@ -81,6 +81,7 @@ class RouterReplay:
         for router in RouterReplay.router_instances:
             router.clear_indices()
 
+    # From verl-project/verl#8795 (as of 2026-12-02).
     def __init__(self, is_mtp_layer: bool = False):
         """Initializes a RouterReplay instance for a specific layer.
 
@@ -388,6 +389,7 @@ def apply_router_replay_patch():
 
         original_hash_routing = TopKRouter._hash_routing
 
+        # From verl-project/verl#8795 (as of 2026-12-02).
         @wraps(original_hash_routing)
         def hash_routing_with_recording(self, logits, input_ids, *args, **kwargs):
             # Megatron-Core dev added ``dense_output``; pass any extra arguments through unchanged.
@@ -464,6 +466,7 @@ def apply_router_replay_patch():
     # Step 3: Define the new __init__ method
     def patched_init(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
+        # From verl-project/verl#8795 (as of 2026-12-02).
         # Megatron-Core builds its own replay object when moe_enable_routing_replay is set (resolved through the
         # module-level RouterReplay, i.e. this class): drop it so each router is registered exactly once.
         existing = getattr(self, "router_replay", None)

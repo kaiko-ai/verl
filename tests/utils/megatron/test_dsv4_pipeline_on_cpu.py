@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# From verl-project/verl#8795 (as of 2026-12-02).
 import pytest
 
 from verl.utils.megatron.dsv4_pipeline import dsv4_logical_layers_per_stage
