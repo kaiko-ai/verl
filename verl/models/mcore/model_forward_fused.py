@@ -1,6 +1,7 @@
 # Copyright 2025 Bytedance Ltd. and/or its affiliates
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# Copyright 2026 kaiko.ai
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -56,11 +57,22 @@ def _supports_output_processor_hook(patching_model: torch.nn.Module) -> bool:
     introduced in Megatron Core 0.18.0. Models without this contract fall back
     to the legacy ``forward`` monkey patch.
 
+    A ``forward`` override that takes ``**kwargs`` (e.g. Megatron-Bridge's Qwen3.5 hybrid language
+    model) is taken to pass them on, so the check continues with its base class.
+
     TODO: Remove this check and the legacy patch once all supported Megatron
     stacks require Megatron Core 0.18.0 or newer.
     """
-    parameters = inspect.signature(patching_model.forward).parameters
-    return {"output_processor", "output_processor_context"}.issubset(parameters)
+    for cls in type(patching_model).__mro__:
+        forward = vars(cls).get("forward")
+        if forward is None:
+            continue
+        parameters = inspect.signature(forward).parameters
+        if {"output_processor", "output_processor_context"}.issubset(parameters):
+            return True
+        if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+            return False
+    return False
 
 
 def _resolve_fused_forward_mode(patching_model: torch.nn.Module) -> str:
@@ -203,16 +215,22 @@ def fused_output_processor(
     return output
 
 
+# From verl-project/verl#8795 (as of 2026-12-02).
 def _get_patching_model(model: torch.nn.Module):
     model = unwrap_model(model)
-    if isinstance(model, GPTModel):
+    # GPTModel, or any language model exposing Megatron's output-processor hook (e.g. HybridModel, which
+    # Megatron-Bridge >= 0.7 builds for DeepSeek-V4): the hook path needs no GPT-specific forward patch.
+    if isinstance(model, GPTModel) or _supports_output_processor_hook(model):
         return model
 
-    if not (hasattr(model, "language_model") and isinstance(model.language_model, GPTModel)):
-        print(f"Model {model.__class__.__name__} is not a supported for fused forward")
-        return None
+    language_model = getattr(model, "language_model", None)
+    if isinstance(language_model, GPTModel) or (
+        language_model is not None and _supports_output_processor_hook(language_model)
+    ):
+        return language_model
 
-    return model.language_model
+    print(f"Model {model.__class__.__name__} is not a supported for fused forward")
+    return None
 
 
 def _validate_liger_moe_runtime(model: GPTModel) -> None:
@@ -286,7 +304,7 @@ def patch_fused_forward(
 ):
     model = _get_patching_model(model)
     if model is None:
-        return
+        return False
     if model_config is not None:
         configured_backend = resolve_fused_kernel_backend((model_config.fused_kernel_options or {}).get("impl_backend"))
         impl_backend = (
@@ -304,14 +322,19 @@ def patch_fused_forward(
         setattr(model, _FUSED_FORWARD_MODE_ATTR, mode)
 
     if mode == _HOOK_MODE:
-        return
+        return True
 
     assert version.parse(mcore.__version__) >= version.parse("0.13.0"), (
         "Fused forward patching requires mecore >= 0.13.0"
     )
+    # From verl-project/verl#8795 (as of 2026-12-02).
+    if not isinstance(model, GPTModel):
+        print(f"Model {model.__class__.__name__} lacks the output-processor hook; the legacy fused forward is GPT-only")
+        return False
     if not hasattr(model, "forward_backup"):
         model.forward_backup = model.forward
         model.forward = _fused_GPTModel_forward.__get__(model, model.__class__)
+    return True
 
 
 def unpatch_fused_forward(model: torch.nn.Module):
