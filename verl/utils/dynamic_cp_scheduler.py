@@ -53,8 +53,8 @@ def _local_padding_mask(
     if cp_layout not in ("zigzag", "contiguous"):
         raise ValueError(f"Unsupported context parallel layout: {cp_layout}")
 
-    cp_layout_factor = 2 if cp_layout == "zigzag" and cp_size > 1 else 1
-    align_size = tp_size * cp_size * cp_layout_factor
+    # As preprocess_thd_engine: zigzag pads every sequence to the split, contiguous only the total.
+    align_size = tp_size * (1 if cp_layout == "contiguous" else cp_size * (2 if cp_size > 1 else 1))
     padded_lens = [math.ceil(seq_len / align_size) * align_size for seq_len in seq_lens]
 
     if min_local_rows is not None:
@@ -66,6 +66,7 @@ def _local_padding_mask(
             padded_lens[-1] += min_total_rows - padded_total_rows
 
     if cp_layout == "contiguous":
+        padded_lens[-1] += -sum(padded_lens) % cp_size
         local_padded_len = sum(padded_lens) // cp_size
         local_global_start = local_padded_len * cp_rank
         local_global_end = local_global_start + local_padded_len

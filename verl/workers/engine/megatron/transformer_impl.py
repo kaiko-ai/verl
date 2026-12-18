@@ -188,9 +188,18 @@ class MegatronEngine(BaseEngine):
     @staticmethod
     def _get_context_parallel_layout(unwrapped_model) -> str:
         config = unwrapped_model.config
-        if getattr(config, "experimental_attention_variant", None) == "dsv4_hybrid" or is_deepseek_v41(config):
-            return "contiguous"
-        return "zigzag"
+        if is_deepseek_v41(config):
+            return "contiguous"  # split by the model's own layout, not by PackedSeqParams
+        if getattr(config, "experimental_attention_variant", None) != "dsv4_hybrid":
+            return "zigzag"
+        from verl.models.mcore.util import _PACKED_SEQ_PARAMS_HAS_CP_PARTITION_MODE
+
+        if config.context_parallel_size > 1 and not _PACKED_SEQ_PARAMS_HAS_CP_PARTITION_MODE:
+            raise ValueError(
+                "DeepSeek-V4 context parallelism requires PackedSeqParams.cp_partition_mode, which "
+                "this Megatron-core version does not provide."
+            )
+        return "contiguous"
 
     def __init__(
         self,
