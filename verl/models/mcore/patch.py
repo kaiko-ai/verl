@@ -648,6 +648,14 @@ def apply_patch_megatron_recomputation_backward():
         # backward, so ``resize_(0)`` would truncate storage the decoder still needs
         # -> async CUDA illegal-memory-access.
         run_fn = getattr(ctx, "run_function", None)
+        # Skip DeepSeek-V4.1 stack checkpoints: a state field (compressed keys/values, index
+        # keys) passes unchanged through several chunks, so it is a saved input of each of
+        # them and freeing it after one chunk's backward breaks the recompute of the others.
+        owner_fn = run_fn
+        while hasattr(owner_fn, "func"):
+            owner_fn = owner_fn.func
+        if getattr(owner_fn, "__self__", None).__class__.__name__ == "DeepSeekV41Stack":
+            return
         for cell in getattr(run_fn, "__closure__", None) or ():
             try:
                 obj = cell.cell_contents

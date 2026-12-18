@@ -268,7 +268,11 @@ def make_megatron_module(
     if wrap_config.is_value_model:
         post_model_creation_callbacks.append(value_model_hook)
     if override_model_config.get("moe_config", {}).get("freeze_moe_router", False):
-        post_model_creation_callbacks.append(freeze_moe_router)
+        from verl.utils.megatron.builder_provider import freeze_nested_moe_router, is_deepseek_v41
+
+        post_model_creation_callbacks.append(
+            freeze_nested_moe_router if is_deepseek_v41(provider) else freeze_moe_router
+        )
 
     # When using PEFT with Megatron-Bridge, we must apply PEFT transformation
     # BEFORE wrapping the model in DDP. This is required because:

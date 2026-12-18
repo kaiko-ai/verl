@@ -129,6 +129,7 @@ def gptmodel_forward_model_engine(
     forced_max_seqlen: Optional[int] = None,
     pad_to_length_bucket: Optional[int] = None,
     cp_layout: str = "zigzag",
+    min_local_rows: Optional[int] = None,
     router_padding_mask: torch.Tensor | None = None,
     mtp_loss_normalization_factor: float | None = None,
     position_ids: torch.Tensor | None = None,
@@ -161,6 +162,7 @@ def gptmodel_forward_model_engine(
             local_cp_size=local_cp_size,
             pad_to_length_bucket=pad_to_length_bucket,
             cp_layout=cp_layout,
+            min_local_rows=min_local_rows,
         )
         # Rank-local THD rows + positions for every model and PP stage: rope LLMs only read positions
         # in MTP; MRoPE positions, when present, are read on every stage.
@@ -198,6 +200,7 @@ def gptmodel_forward_model_engine(
                     local_cp_size=local_cp_size,
                     pad_to_length_bucket=pad_to_length_bucket,
                     cp_layout=cp_layout,
+                    min_local_rows=min_local_rows,
                 )[0]
 
             model_kwargs["labels"] = args["label"].contiguous()
@@ -229,6 +232,7 @@ def gptmodel_forward_model_engine(
                     local_cp_size=local_cp_size,
                     pad_to_length_bucket=pad_to_length_bucket,
                     cp_layout=cp_layout,
+                    min_local_rows=min_local_rows,
                 )[0]
                 for k, v in logits_processor_args.items()
             }

@@ -42,6 +42,12 @@ from verl.utils.dynamic_cp_scheduler import (
     get_megatron_dynamic_cp_scheduler_cls,
     postprocess_dynamic_cp_batch,
 )
+from verl.utils.megatron.builder_provider import (
+    BUILDER_ONLY_MODEL_TYPES,
+    BuilderModelProvider,
+    deepseek_v41_min_local_rows,
+    is_deepseek_v41,
+)
 from verl.utils.megatron.pipeline_parallel import make_batch_generator
 from verl.utils.megatron.router_replay_patch import RouterReplay, RouterReplayAction, apply_router_replay_patch
 from verl.utils.megatron.router_replay_utils import (
@@ -181,7 +187,8 @@ class MegatronEngine(BaseEngine):
 
     @staticmethod
     def _get_context_parallel_layout(unwrapped_model) -> str:
-        if getattr(unwrapped_model.config, "experimental_attention_variant", None) == "dsv4_hybrid":
+        config = unwrapped_model.config
+        if getattr(config, "experimental_attention_variant", None) == "dsv4_hybrid" or is_deepseek_v41(config):
             return "contiguous"
         return "zigzag"
 
@@ -357,7 +364,19 @@ class MegatronEngine(BaseEngine):
             self.model_config.local_path, trust_remote_code=self.model_config.trust_remote_code
         )
         # Get Megatron provider and configure it
-        provider = bridge.to_megatron_provider(load_weights=False)
+        if getattr(self.model_config.hf_config, "model_type", None) in BUILDER_ONLY_MODEL_TYPES:
+            if self.engine_config.dynamic_context_parallel:
+                raise NotImplementedError(
+                    "DeepSeek-V4.1 context parallelism is static; dynamic_context_parallel is not supported."
+                )
+            if self.engine_config.context_parallel_size > 1:
+                # A rank reads the last tokens of the rank before it, so the ranks hold consecutive slices.
+                override_transformer_config.update(
+                    {"linear_cp_layout": "contiguous", "attention_cp_layout": "contiguous"}
+                )
+            provider = BuilderModelProvider(bridge)
+        else:
+            provider = bridge.to_megatron_provider(load_weights=False)
 
         # Match verl implementation (need variable_seq_lengths)
         from megatron.core.transformer.enums import AttnBackend
@@ -1037,15 +1056,11 @@ class MegatronEngine(BaseEngine):
         dcp_group = None
         if self.engine_config.dynamic_context_parallel:
             dcp_group = mpu.get_data_parallel_group(with_context_parallel=True)
-            cp_layout = (
-                "contiguous"
-                if getattr(self.tf_config, "experimental_attention_variant", None) == "dsv4_hybrid"
-                else "zigzag"
-            )
-            min_local_rows = (
-                self.tf_config.csa_window_size
-                if cp_layout == "contiguous" and self.engine_config.use_fused_kernels
-                else None
+            is_dsv4_hybrid = getattr(self.tf_config, "experimental_attention_variant", None) == "dsv4_hybrid"
+            cp_layout = "contiguous" if is_dsv4_hybrid or is_deepseek_v41(self.tf_config) else "zigzag"
+            # The padding mask of a micro-batch has to match the packing of its forward pass.
+            min_local_rows = deepseek_v41_min_local_rows(self.tf_config, dynamic=True) or (
+                self.tf_config.csa_window_size if is_dsv4_hybrid and self.engine_config.use_fused_kernels else None
             )
             scheduler = DynamicCPScheduler(
                 max_seqlen_per_dp_cp_rank=self.engine_config.max_seqlen_per_dp_cp_rank,
@@ -1391,6 +1406,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
         pad_to_length_bucket: int | None = None,
         cp_layout: str = "zigzag",
         local_cp_size: int | None = None,
+        min_local_rows: int | None = None,
     ):
         assert logits.shape[:2] == label.shape[:2]
         # avoid non-positive temperature such as padding
@@ -1436,6 +1452,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
                     pad_to_length_bucket=pad_to_length_bucket,
                     cp_layout=cp_layout,
                     local_cp_size=local_cp_size,
+                    **({} if min_local_rows is None else {"min_local_rows": min_local_rows}),
                 )
             )
         if not distillation_only:
@@ -1498,7 +1515,8 @@ class MegatronEngineWithLMHead(MegatronEngine):
 
         unwrapped_model = unwrap_model(model)
         cp_layout = self._get_context_parallel_layout(unwrapped_model)
-        min_local_rows = (
+        v41_min_local_rows = deepseek_v41_min_local_rows(self.tf_config, dynamic=local_cp_size is not None)
+        min_local_rows = v41_min_local_rows or (
             self.tf_config.csa_window_size
             if getattr(self.tf_config, "experimental_attention_variant", None) == "dsv4_hybrid"
             else None
@@ -1608,6 +1626,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 pad_to_length_bucket=pad_to_length_bucket,
                 cp_layout=cp_layout,
                 local_cp_size=local_cp_size,
+                min_local_rows=v41_min_local_rows,
             )
 
             response_attention_mask = None
@@ -1647,6 +1666,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 forced_max_seqlen=tu.get_non_tensor_data(data=batch, key="forced_max_seqlen", default=None),
                 pad_to_length_bucket=pad_to_length_bucket,
                 cp_layout=cp_layout,
+                min_local_rows=v41_min_local_rows,
                 position_ids=batch.get("position_ids", None),
             )
 
@@ -1769,6 +1789,7 @@ class MegatronEngineWithValueHead(MegatronEngineWithLMHead):
                 else None
             ),
             cp_layout=cp_layout,
+            min_local_rows=deepseek_v41_min_local_rows(self.tf_config),
             position_ids=batch.get("position_ids", None),
         )
 
