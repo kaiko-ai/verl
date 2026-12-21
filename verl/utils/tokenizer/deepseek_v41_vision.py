@@ -33,6 +33,9 @@ from io import BytesIO
 from typing import Any
 
 IMAGE_PLACEHOLDER = "<｜deepseek_image｜>"
+# Role codes of the per-image ``types`` tensor, not token ids: every span position carries the
+# placeholder's token id. Same values as the reference ``image_processor.py``
+# (https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/inference/image_processor.py).
 IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(4)
 
 
@@ -49,7 +52,9 @@ def num_image_tokens(n_llm_h: int, n_llm_w: int) -> int:
     return n_llm_h * (n_llm_w + 1) + 2
 
 
-def solve_resize_ratio(height, width, patch_size: int, downsample_ratio: int, max_n_token: int) -> tuple[int, int]:
+def solve_resize_ratio(
+    height: float, width: float, patch_size: int, downsample_ratio: int, max_n_token: int
+) -> tuple[int, int]:
     """Largest aspect-preserving pixel size whose token grid fits in ``max_n_token``."""
     r = height / width
     max_w_float = math.sqrt((max_n_token - 2) / r + 0.25) - 0.5
@@ -70,7 +75,13 @@ def solve_resize_ratio(height, width, patch_size: int, downsample_ratio: int, ma
 
 
 def safe_resize(
-    height, width, best_height: int, best_width: int, patch_size: int, downsample_ratio: int, max_n_token: int
+    height: float,
+    width: float,
+    best_height: int,
+    best_width: int,
+    patch_size: int,
+    downsample_ratio: int,
+    max_n_token: int,
 ) -> tuple[int, int, int, int]:
     """Shrink the pixel size until the image costs at most ``max_n_token`` tokens."""
     n_llm_h, n_llm_w = llm_grid(best_height, best_width, patch_size, downsample_ratio)
@@ -181,6 +192,8 @@ class DeepSeekV41ImageProcessor:
         if self.max_wh_ratio is not None and image.width >= self.max_wh_ratio * image.height:
             image = image.resize((best_width, best_height))
         else:
+            # Gray padding as in the reference image_processor.py (via vLLM's load_image); it
+            # normalizes to about 0 below.
             image = ImageOps.pad(image, (best_width, best_height), color=(127, 127, 127))
         x = torch.from_numpy(np.asarray(image, dtype=np.float32)).permute(2, 0, 1) / 255
         x = ((x - 0.5) / 0.5).to(torch.bfloat16)
