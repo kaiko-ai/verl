@@ -667,19 +667,26 @@ class DeepSeekV4ToolParser(ToolParser):
     Reference: the encoding README shipped with the DeepSeek-V4 series models.
     """
 
+    # DSML tag names after ``｜DSML｜``; DeepSeek-V4.1 prefixes them with a space.
+    tool_calls_tag = "tool_calls"
+    invoke_tag = "invoke"
+    parameter_tag = "parameter"
+
     def __init__(self, tokenizer) -> None:
         super().__init__(tokenizer)
         self.dsml_token = "｜DSML｜"
         self.eos_token = "<｜end▁of▁sentence｜>"
         self.think_end_token = "</think>"
-        self.tool_calls_start_token = f"<{self.dsml_token}tool_calls>"
-        self.tool_calls_end_token = f"</{self.dsml_token}tool_calls>"
+        self.tool_calls_start_token = f"<{self.dsml_token}{self.tool_calls_tag}>"
+        self.tool_calls_end_token = f"</{self.dsml_token}{self.tool_calls_tag}>"
 
-        dsml = regex.escape(self.dsml_token)
-        self.tool_calls_regex = regex.compile(rf"<{dsml}tool_calls>(.*?)</{dsml}tool_calls>", regex.DOTALL)
-        self.invoke_regex = regex.compile(rf'<{dsml}invoke name="(.*?)">(.*?)</{dsml}invoke>', regex.DOTALL)
+        calls, invoke, parameter = (
+            regex.escape(self.dsml_token + tag) for tag in (self.tool_calls_tag, self.invoke_tag, self.parameter_tag)
+        )
+        self.tool_calls_regex = regex.compile(rf"<{calls}>(.*?)</{calls}>", regex.DOTALL)
+        self.invoke_regex = regex.compile(rf'<{invoke} name="(.*?)">(.*?)</{invoke}>', regex.DOTALL)
         self.parameter_regex = regex.compile(
-            rf'<{dsml}parameter name="(.*?)" string="(true|false)">(.*?)</{dsml}parameter>',
+            rf'<{parameter} name="(.*?)" string="(true|false)">(.*?)</{parameter}>',
             regex.DOTALL,
         )
 
@@ -737,6 +744,26 @@ class DeepSeekV4ToolParser(ToolParser):
         """
         _, _, content = text.rpartition(self.think_end_token)
         return content
+
+
+@ToolParser.register("deepseek_v41")
+class DeepSeekV41ToolParser(DeepSeekV4ToolParser):
+    """Tool parser for DeepSeek-V4.1 DSML function calls: V4's format with spaced tag names.
+
+    Format::
+
+        <｜DSML｜ calls>
+        <｜DSML｜ invoke name="func_name">
+        <｜DSML｜ parameter name="key" string="true">str_val</｜DSML｜ parameter>
+        </｜DSML｜ invoke>
+        </｜DSML｜ calls>
+
+    Reference: ``encoding/README.md`` shipped with DeepSeek-V4.1.
+    """
+
+    tool_calls_tag = " calls"
+    invoke_tag = " invoke"
+    parameter_tag = " parameter"
 
 
 @ToolParser.register("gemma4")

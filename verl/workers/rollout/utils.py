@@ -121,6 +121,11 @@ def dedup_image_tokens(prompt_ids: list[int], processor):
     <|image><|image|><|image|>...<|image|><image|>
     =>
     <|image|>
+
+    DeepSeek-V4.1:
+    <｜deepseek_image｜><｜deepseek_image｜>...<｜deepseek_image｜>
+    =>
+    <｜deepseek_image｜>
     ```
     """
     match processor.__class__.__name__:
@@ -139,6 +144,14 @@ def dedup_image_tokens(prompt_ids: list[int], processor):
             mask[1:] &= ~(is_image[1:] & is_image[:-1])
             mask[:-1] &= ~(is_boi[:-1] & is_image[1:])
             mask[1:] &= ~(is_eoi[1:] & is_image[:-1])
+            return prompt_ids[mask].tolist()
+        case "DeepSeekV41Processor":
+            # Every position of a span, delimiters included, is <｜deepseek_image｜>; the encoder
+            # joins content parts with "\n\n", so two images never form one run.
+            prompt_ids = np.array(prompt_ids)
+            is_image = prompt_ids == processor.image_token_id
+            mask = np.ones(len(prompt_ids), dtype=bool)
+            mask[1:] &= ~(is_image[1:] & is_image[:-1])
             return prompt_ids[mask].tolist()
         case _:
             return prompt_ids

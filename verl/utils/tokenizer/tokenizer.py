@@ -192,6 +192,18 @@ def hf_processor(name_or_path, **kwargs):
     """
     from transformers import AutoConfig, AutoProcessor, PreTrainedTokenizerBase
 
+    # DeepSeek-V4.1 vision checkpoints ship no Hugging Face processor. Returning one here also
+    # takes precedence over HFModelConfig's processor fallback if verl-project/verl#9104 lands,
+    # since that only builds its DeepSeekV41VLProcessor when the processor is still None.
+    try:
+        from .deepseek_v41_vision import load_deepseek_v41_processor
+
+        processor = load_deepseek_v41_processor(name_or_path, lambda: hf_tokenizer(name_or_path, **kwargs))
+        if processor is not None:
+            return processor
+    except Exception as e:
+        warnings.warn(f"Failed to create a DeepSeek-V4.1 processor: {e}", stacklevel=1)
+
     try:
         processor = AutoProcessor.from_pretrained(name_or_path, **kwargs)
         # In newer transformers, AutoProcessor may legitimately fall back to a
