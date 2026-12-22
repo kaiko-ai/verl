@@ -47,6 +47,7 @@ from verl.utils.vllm.vllm_quant_utils import (
     refresh_rocm_attention_weight_caches,
     reset_uncalibrated_kv_cache_scales,
 )
+from verl.workers.rollout.vllm_rollout import patch_sync
 from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedWeightReceiver
 from verl.workers.rollout.vllm_rollout.weight_update_utils import (
     apply_buffer_updates,
@@ -363,16 +364,29 @@ class vLLMColocateWorkerExtension:
                 restore_moe_expert_maps(model)
 
         reload_context = nullcontext()
+        patch_map = self._patch_map()
+        patch_index: dict[str, torch.Tensor] = {}
+        patched = reloading = False
+        before_reload = None
+
+        def start_direct_reload() -> None:
+            # vLLM views the live tensors back to the checkpoint layout the loaders expect (direct reload)
+            nonlocal reloading, before_reload
+            from vllm.model_executor.model_loader.reload import start_reload
+
+            # Whole tensors after patches repeat the patched weights: the reload must reach the same bytes.
+            before_reload = patch_map.digest() if patched else None
+            for model in self._iter_all_models():
+                start_reload(model)
+            reloading = True
+
         if peft_config and base_sync_done:
             # Remove the old LoRA before the new one arrives (applied after is_last below).
             self.remove_lora(VLLM_LORA_INT_ID)
             logger.info("LoRA adapter sync: remove old lora and prepare new lora")
         elif not is_npu_available:
-            # vLLM views the live tensors back to the checkpoint layout the loaders expect (direct reload)
-            from vllm.model_executor.model_loader.reload import start_reload
-
-            for model in self._iter_all_models():
-                start_reload(model)
+            if patch_map is None:
+                start_direct_reload()
         elif not is_quantized_model(self.model_runner.vllm_config):
             for model in self._iter_all_models():
                 patch_vllm_moe_model_weight_loader(model)
@@ -399,7 +413,24 @@ class vLLMColocateWorkerExtension:
         received_engram_from_ipc = False
 
         def on_bucket_received(weights: list[tuple[str, torch.Tensor]], is_last: bool) -> None:
-            nonlocal received_engram_from_ipc
+            nonlocal received_engram_from_ipc, patched
+            if patch_map is not None:
+                # Patches are written in place; the first whole tensor starts a reload.
+                whole = []
+                for name, tensor in weights:
+                    if name.endswith(patch_sync.INDEX):
+                        patch_index[name.removesuffix(patch_sync.INDEX)] = tensor.clone()
+                    elif name.endswith(patch_sync.VALUES):
+                        name = name.removesuffix(patch_sync.VALUES)
+                        patch_map.apply(name, tensor, patch_index.pop(name, None))
+                        patched = True
+                    else:
+                        whole.append((name, tensor))
+                weights = whole
+                if weights and not reloading:
+                    start_direct_reload()
+                if not weights:
+                    return
             if lora_weights is not None:
                 # Copy: add_lora keeps these past the callback (reused IPC buffer, #6454). One CPU block per
                 # bucket in vLLM's LoRA dtype turns vLLM's per-tensor cast and pin_memory into no-ops.
@@ -464,16 +495,44 @@ class vLLMColocateWorkerExtension:
 
                 for model, model_config in self._iter_all_models_with_config():
                     process_weights_after_loading(model, model_config, self.device)
-            else:
+            elif reloading:
                 # vLLM reruns post-load processing once, after the last bucket
                 from vllm.model_executor.model_loader.reload import finish_reload
 
                 for model, model_config in self._iter_all_models_with_config():
                     finish_reload(model, model_config, self.device)
+                if patch_map is not None:
+                    patch_map.check()
+                if before_reload is not None:
+                    differing = patch_map.differing(before_reload)
+                    total = sum(differing.values())
+                    logger.warning(f"patch sync: {total} bytes differ between the patched and the reloaded weights")
+                    if differing:
+                        worst = sorted(differing.items(), key=lambda item: -item[1])[:20]
+                        raise RuntimeError(f"patch sync: the patches left {total} bytes unlike a reload's: {worst}")
+            else:
+                # Patches only: rebuild what the modules derive from their weights, as a reload ends.
+                from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+
+                for model in self._iter_all_models():
+                    finalize_model_weights(model)
+            if not (peft_config and base_sync_done) and not is_npu_available:
                 if is_quantized_model(self.model_runner.vllm_config):
                     for model in self._iter_all_models():
                         reset_uncalibrated_kv_cache_scales(model)
                         refresh_rocm_attention_weight_caches(model)
+
+    def _patch_map(self):
+        """The map for in-place weight patches, built before the first sync; None without rollout.patch_sync."""
+        if not os.environ.get(patch_sync.PATCH_SYNC_ENV):
+            return None
+        if getattr(self, "_patch_map_built", None) is None:
+            model_config = self.model_runner.vllm_config.model_config
+            tensors = patch_sync.checkpoint_tensors(getattr(model_config, "model_weights", None) or model_config.model)
+            # Engram tables are never patched, and a model may keep them in host memory.
+            tensors = [t for t in tensors if not is_engram_table_param(t.name)]
+            self._patch_map_built = patch_sync.PatchMap(self, tensors)
+        return self._patch_map_built
 
     def _apply_buffer_updates_all_models(self, buffer_updates, main_named_buffers):
         """Apply buffer updates to the main model and any synced MTP drafter.

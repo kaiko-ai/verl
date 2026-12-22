@@ -71,6 +71,7 @@ from verl.workers.rollout.utils import (
     validate_topk_logprob_request,
     warn_topk_logprob_budget,
 )
+from verl.workers.rollout.vllm_rollout import patch_sync
 from verl.workers.rollout.vllm_rollout.utils import (
     VLLM_LORA_INT_ID,
     VLLM_LORA_NAME,
@@ -1604,6 +1605,10 @@ class vLLMHttpServer:
         ):
             # refits update the weights in place (direct reload); sharded_rdt, LoRA, and online quant use layerwise
             os.environ.setdefault("VLLM_RELOAD_MODE", "direct")
+        if self.config.patch_sync:
+            if os.environ.get("VLLM_RELOAD_MODE") != "direct" or self.config.free_cache_engine:
+                raise ValueError("rollout.patch_sync needs vLLM's direct reload and rollout.free_cache_engine=False")
+            os.environ[patch_sync.PATCH_SYNC_ENV] = "1"  # read by the workers this server starts
 
     def _get_override_generation_config(self) -> dict:
         """Return the override_generation_config dict."""
