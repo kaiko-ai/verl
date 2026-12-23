@@ -274,6 +274,12 @@ def make_megatron_module(
             freeze_nested_moe_router if is_deepseek_v41(provider) else freeze_moe_router
         )
 
+    frozen_expert_layers = override_model_config.get("moe_config", {}).get("freeze_expert_layers")
+    if frozen_expert_layers:
+        from verl.utils.megatron.builder_provider import freeze_expert_layers
+
+        post_model_creation_callbacks.append(freeze_expert_layers(frozen_expert_layers))
+
     # When using PEFT with Megatron-Bridge, we must apply PEFT transformation
     # BEFORE wrapping the model in DDP. This is required because:
     # 1. PEFT freezes base model parameters (requires_grad=False)

@@ -78,6 +78,27 @@ def freeze_nested_moe_router(model):
     return chunks
 
 
+def freeze_expert_layers(blocks):
+    """A hook that freezes the routed experts of the given blocks, counted as the checkpoint counts its layers.
+
+    A frozen expert keeps its weight but gets no gradient and no optimizer state.
+    """
+    blocks = set(blocks)
+
+    def hook(model):
+        chunks = model if isinstance(model, list) else [model]
+        for chunk in chunks:
+            for layer in getattr(getattr(chunk, "decoder", None), "layers", None) or []:
+                # DeepSeek-V4.1 builds a block as two decoder layers: attention, then MoE.
+                per_block = 2 if hasattr(layer, "inner_layer") else 1
+                experts = getattr(getattr(inner_layer(layer), "mlp", None), "experts", None)
+                if experts is not None and (layer.layer_number - 1) // per_block in blocks:
+                    experts.requires_grad_(False)
+        return chunks
+
+    return hook
+
+
 class BuilderModelProvider:
     """A builder-backed model's ``ModelConfig``, with the provider methods the engine calls.
 
