@@ -24,7 +24,6 @@ A patch travels in the weight stream as two entries, `<name>@patch_index` and `<
 replaced whole has only the second."""
 
 import glob
-import hashlib
 import logging
 import math
 import os
@@ -45,6 +44,8 @@ PATCH_SYNC_ENV = "VERL_VLLM_PATCH_SYNC"
 _CHUNK_BYTES = 1 << 30
 # Positions coded at a time: an int64 each.
 _SLICE = 64 << 20
+# Storage bytes decoded at a time: small, so that the int64 temporaries of a step are reused.
+_STEP = 1 << 21
 
 
 class Target(NamedTuple):
@@ -102,26 +103,22 @@ def _packed(read: torch.Tensor) -> torch.Tensor | tuple[torch.Tensor, torch.Tens
     return (values, counts) if values.nbytes + counts.nbytes < read.nbytes else read
 
 
-def _unpacked(snapshot) -> torch.Tensor:
+def _unpacked(snapshot: torch.Tensor | tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
     return torch.repeat_interleave(*snapshot) if isinstance(snapshot, tuple) else snapshot
 
 
-def _nbytes(snapshot) -> int:
+def _nbytes(snapshot: torch.Tensor | tuple[torch.Tensor, torch.Tensor]) -> int:
     return sum(t.nbytes for t in snapshot) if isinstance(snapshot, tuple) else snapshot.nbytes
 
 
-def _by_source(src: torch.Tensor, dst: torch.Tensor, bounds: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """`src` ascending and `dst` with it. Bytes that make up whole tensors, each byte once, are put in place by
-    counting, which a sort of a large storage is far slower than; anything else is sorted."""
-    owner = torch.bucketize(src, bounds, right=True) - 1
-    count = torch.bincount(owner, minlength=len(bounds) - 1)
-    if bool(((count == 0) | (count == bounds.diff())).all()):
-        place = (count.cumsum(0) - count)[owner] + src - bounds[owner]
-        placed = torch.full_like(dst, -1).scatter_(0, place, dst)
-        if bool((placed >= 0).all()):
-            return torch.empty_like(src).scatter_(0, place, src), placed
-    order = src.argsort(stable=True)
-    return src[order], dst[order]
+def _positions(digits: list[torch.Tensor], inverted: torch.Tensor, total: int, start: int, end: int) -> torch.Tensor:
+    """The checkpoint position of the bytes [start, end) of a storage; -1 for a byte that was computed or left
+    over, which the pass with the inverted digit tells from one that was moved."""
+    src = torch.zeros(end - start, dtype=torch.long)
+    for digit, read in enumerate(digits):
+        src += read[start:end].long() << (8 * digit)
+    src[(inverted[start:end] != 255 - (src & 255)) | (src >= total)] = -1
+    return src
 
 
 class PatchMap:
@@ -150,25 +147,56 @@ class PatchMap:
         inverted = self._load(tensors, lambda ids: 255 - (ids & 255))
         started.append(time.monotonic())
         self.storages = _storages(self.model, skip)
-        if any(read.keys() != self.storages.keys() for read in [*passes, inverted]):
+        if any(read.keys() != self.storages.keys() for read in passes):
             raise RuntimeError("patch map: the model's storages moved between two reloads")
         raw = (digits + 1) * sum(view.nbytes for view in self.storages.values())
         held = sum(_nbytes(snapshot) for read in [*passes, inverted] for snapshot in read.values())
 
         self.targets: dict[str, Target] = {}
-        patterns: dict[tuple, torch.Tensor] = {}
+        patterns: dict[tuple, list[tuple[torch.Tensor, torch.Tensor]]] = {}
         threads = torch.get_num_threads()
         torch.set_num_threads(max(threads, (os.cpu_count() or 1) // 16))
+        sizes = self.bounds.diff()
         for ptr, storage in self.storages.items():
-            src = torch.zeros(storage.numel(), dtype=torch.long)
-            for digit, read in enumerate(passes):
-                src += _unpacked(read.pop(ptr)).long() << (8 * digit)
-            moved = (inverted.pop(ptr) == 255 - (src & 255)) & (src < total)
-            src, dst = _by_source(src[moved], moved.nonzero().squeeze(1), self.bounds)
-            cuts = torch.searchsorted(src, self.bounds)
-            for i in cuts.diff().nonzero().squeeze(1).tolist():
-                start, end = int(cuts[i]), int(cuts[i + 1])
-                self._add(tensors[i], storage, src[start:end] - int(self.bounds[i]), dst[start:end], patterns)
+            read, flipped = [_unpacked(read.pop(ptr)) for read in passes], inverted.pop(ptr)
+            steps = [(start, min(start + _STEP, storage.numel())) for start in range(0, storage.numel(), _STEP)]
+
+            def moved(start: int, end: int, read=read, flipped=flipped):
+                """(checkpoint position, tensor, storage byte) of the bytes of a step that were moved."""
+                src = _positions(read, flipped, total, start, end)
+                keep = src >= 0
+                src, dst = src[keep], torch.arange(start, end)[keep]
+                if not src.numel():
+                    return src, src, dst
+                # A step holds bytes of few tensors: only their bounds are searched.
+                low, high = (int(torch.searchsorted(self.bounds, edge, right=True)) for edge in (src.min(), src.max()))
+                return src, low - 1 + torch.bucketize(src, self.bounds[low:high], right=True), dst
+
+            count = torch.zeros(len(tensors), dtype=torch.long)
+            for step in steps:
+                count += torch.bincount(moved(*step)[1], minlength=len(tensors))
+            first = count.cumsum(0) - count
+            # Whole tensors, each byte once, are put in order by counting: a sort of a large storage is far
+            # slower.
+            placed = torch.full((int(count.sum()),), -1)
+            if bool(((count == 0) | (count == sizes)).all()):
+                for step in steps:
+                    src, owner, dst = moved(*step)
+                    placed[first[owner] + src - self.bounds[owner]] = dst
+            if bool((placed >= 0).all()):
+                for i in count.nonzero().squeeze(1).tolist():
+                    self._add(tensors[i], storage, placed[first[i] : first[i] + count[i]], 1, patterns)
+                continue
+            src, _, dst = (torch.cat(parts) for parts in zip(*(moved(*step) for step in steps), strict=True))
+            order = src.argsort(stable=True)
+            src, dst = src[order], dst[order]
+            for i in count.nonzero().squeeze(1).tolist():
+                piece = slice(int(first[i]), int(first[i] + count[i]))
+                copies = int(count[i] // sizes[i])
+                whole = count[i] == copies * sizes[i] and bool(
+                    (torch.bincount(src[piece] - self.bounds[i], minlength=int(sizes[i])) == copies).all()
+                )
+                self._add(tensors[i], storage, dst[piece] if whole else None, copies, patterns)
         torch.set_num_threads(threads)
         started.append(time.monotonic())
         # A tensor that reaches no storage is one the loaders drop, such as another rank's experts.
@@ -182,7 +210,7 @@ class PatchMap:
         logger.warning(
             f"patch map: {len(self.targets)} of {len(tensors)} checkpoint tensors ({total} bytes) can be "
             f"patched, {sum(t.pattern is not None for t in self.targets.values())} of them through "
-            f"{len(patterns)} tables, after {digits + 1} passes of "
+            f"{sum(map(len, patterns.values()))} tables, after {digits + 1} passes of "
             f"{[round(end - start, 1) for start, end in zip(started, started[1:-1], strict=False)]} s and "
             f"{round(started[-1] - started[-2], 1)} s of decoding; the build "
             f"held {held} bytes of the {raw} read from {len(self.storages)} storages and at most {peak} bytes "
@@ -214,12 +242,11 @@ class PatchMap:
         read = {ptr: view.to("cpu", copy=True) for ptr, view in _storages(self.model, self.skip).items()}
         return {ptr: _packed(view) for ptr, view in read.items()} if pack else read
 
-    def _add(self, tensor: Stored, storage, src, dst, patterns) -> None:
-        """Record the target of one checkpoint tensor; None if only part of it moved or it moved to two storages."""
+    def _add(self, tensor: Stored, storage, dst: torch.Tensor | None, copies: int, patterns) -> None:
+        """Record the target of one checkpoint tensor from the storage bytes its bytes moved to, in its own
+        order, `copies` of each; None if only part of it moved (`dst` None) or it moved to two storages."""
         name, nbytes = tensor.name, tensor.nbytes
-        copies = src.numel() // nbytes
-        whole = src.numel() == copies * nbytes and bool((torch.bincount(src, minlength=nbytes) == copies).all())
-        if not whole or name in self.targets:
+        if dst is None or name in self.targets:
             self.targets[name] = None
             return
         base = int(dst.min())
@@ -227,10 +254,12 @@ class PatchMap:
         if copies == 1 and torch.equal(pattern[:, 0], torch.arange(nbytes)):
             pattern = None
         else:  # tensors of one shape share a table
-            key = (storage.device, nbytes, copies, hashlib.blake2b(pattern.numpy()).digest())
-            if key not in patterns:
-                patterns[key] = pattern.to(storage.device)
-            pattern = patterns[key]
+            tables = patterns.setdefault((storage.device, nbytes, copies), [])
+            shared = next((on_device for host, on_device in tables if torch.equal(host, pattern)), None)
+            if shared is None:
+                shared = pattern.to(storage.device)
+                tables.append((pattern, shared))
+            pattern = shared
         self.targets[name] = Target(storage, base, pattern, nbytes)
 
     def check(self) -> None:
