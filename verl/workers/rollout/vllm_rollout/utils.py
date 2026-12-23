@@ -522,6 +522,11 @@ class vLLMColocateWorkerExtension:
                         reset_uncalibrated_kv_cache_scales(model)
                         refresh_rocm_attention_weight_caches(model)
 
+    def build_patch_map(self) -> None:
+        """Build the map for in-place weight patches, which takes minutes on a large model: a weight sync that
+        waited for it would hold the trainer's ranks in a collective."""
+        self._patch_map()
+
     def _patch_map(self):
         """The map for in-place weight patches, built before the first sync; None without rollout.patch_sync."""
         if not os.environ.get(patch_sync.PATCH_SYNC_ENV):
@@ -531,7 +536,7 @@ class vLLMColocateWorkerExtension:
             tensors = patch_sync.checkpoint_tensors(getattr(model_config, "model_weights", None) or model_config.model)
             # Engram tables are never patched, and a model may keep them in host memory.
             tensors = [t for t in tensors if not is_engram_table_param(t.name)]
-            self._patch_map_built = patch_sync.PatchMap(self, tensors)
+            self._patch_map_built = patch_sync.PatchMap(self, tensors, skip=is_engram_table_param)
         return self._patch_map_built
 
     def _apply_buffer_updates_all_models(self, buffer_updates, main_named_buffers):

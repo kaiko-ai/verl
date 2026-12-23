@@ -28,6 +28,10 @@ import hashlib
 import logging
 import math
 import os
+import re
+import time
+from collections import Counter
+from collections.abc import Callable
 from typing import Any, NamedTuple
 
 import torch
@@ -39,6 +43,8 @@ INDEX, VALUES = "@patch_index", "@patch_values"
 # Set by the rollout server for its vLLM workers when rollout.patch_sync is on.
 PATCH_SYNC_ENV = "VERL_VLLM_PATCH_SYNC"
 _CHUNK_BYTES = 1 << 30
+# Positions coded at a time: an int64 each.
+_SLICE = 64 << 20
 
 
 class Target(NamedTuple):
@@ -76,60 +82,116 @@ def checkpoint_tensors(model_path: str) -> list[Stored]:
     return tensors
 
 
-def _storages(model: torch.nn.Module) -> dict[int, torch.Tensor]:
-    """A byte view of every storage the model's loaded tensors use, by address."""
+def _storages(model: torch.nn.Module, skip: Callable[[str], bool]) -> dict[int, torch.Tensor]:
+    """A byte view of every storage the model's loaded tensors use, by address, but for the tensors named by
+    `skip`."""
     from vllm.model_executor.model_loader.reload.direct import loadable_tensors
 
     views = {}
-    for _, tensor in loadable_tensors(model):
+    for name, tensor in loadable_tensors(model):
         storage = tensor.untyped_storage()
-        if storage.nbytes() and storage.data_ptr() not in views:
+        if storage.nbytes() and storage.data_ptr() not in views and not skip(name):
             views[storage.data_ptr()] = torch.empty(0, dtype=torch.uint8, device=tensor.device).set_(storage)
     return views
 
 
-class PatchMap:
-    """The map from checkpoint bytes to the storage bytes of `ext`'s model. Built before the first weight sync,
-    while the model holds no weights worth keeping: the passes overwrite them."""
+def _packed(read: torch.Tensor) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Bytes as (values, run lengths) when that is smaller: a high digit of a position is the same over long
+    runs of copied bytes."""
+    values, counts = torch.unique_consecutive(read, return_counts=True)
+    return (values, counts) if values.nbytes + counts.nbytes < read.nbytes else read
 
-    def __init__(self, ext: Any, tensors: list[Stored]):
-        self.ext, self.model = ext, ext.model_runner.model
+
+def _unpacked(snapshot) -> torch.Tensor:
+    return torch.repeat_interleave(*snapshot) if isinstance(snapshot, tuple) else snapshot
+
+
+def _nbytes(snapshot) -> int:
+    return sum(t.nbytes for t in snapshot) if isinstance(snapshot, tuple) else snapshot.nbytes
+
+
+def _by_source(src: torch.Tensor, dst: torch.Tensor, bounds: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """`src` ascending and `dst` with it. Bytes that make up whole tensors, each byte once, are put in place by
+    counting, which a sort of a large storage is far slower than; anything else is sorted."""
+    owner = torch.bucketize(src, bounds, right=True) - 1
+    count = torch.bincount(owner, minlength=len(bounds) - 1)
+    if bool(((count == 0) | (count == bounds.diff())).all()):
+        place = (count.cumsum(0) - count)[owner] + src - bounds[owner]
+        placed = torch.full_like(dst, -1).scatter_(0, place, dst)
+        if bool((placed >= 0).all()):
+            return torch.empty_like(src).scatter_(0, place, src), placed
+    order = src.argsort(stable=True)
+    return src[order], dst[order]
+
+
+class PatchMap:
+    """The map from checkpoint bytes to the storage bytes of `ext`'s model, but for the storages of the tensors
+    named by `skip`. Built before the first weight sync, while the model holds no weights worth keeping: the
+    passes overwrite them. The build keeps what it reads in host memory, one byte per storage byte and pass at
+    most, and decodes one storage at a time."""
+
+    def __init__(self, ext: Any, tensors: list[Stored], skip: Callable[[str], bool] = lambda name: False):
+        self.ext, self.model, self.skip = ext, ext.model_runner.model, skip
         self.bounds = torch.tensor([0] + [t.nbytes for t in tensors]).cumsum(0)
         total = int(self.bounds[-1])
         digits = max(1, (total.bit_length() + 7) // 8)
+        cuda = ext.device.type == "cuda"
+        if cuda:
+            torch.cuda.reset_peak_memory_stats(ext.device)
+            allocated = torch.cuda.memory_allocated(ext.device)
+        started = [time.monotonic()]
 
         # One base-256 digit of each byte's position per pass; a last pass with the lowest digit inverted
         # tells a byte that was moved from one that was computed or left over.
-        source: dict[int, torch.Tensor] = {}
+        passes = []
         for digit in range(digits):
-            for ptr, read in self._load(tensors, lambda ids, d=digit: (ids >> (8 * d)) & 255).items():
-                source[ptr] = source.get(ptr, 0) + (read.long() << (8 * digit))
+            passes.append(self._load(tensors, lambda ids, d=digit: (ids >> (8 * d)) & 255, pack=digit > 0))
+            started.append(time.monotonic())
         inverted = self._load(tensors, lambda ids: 255 - (ids & 255))
-        self.storages = _storages(self.model)
-        if self.storages.keys() != source.keys():
+        started.append(time.monotonic())
+        self.storages = _storages(self.model, skip)
+        if any(read.keys() != self.storages.keys() for read in [*passes, inverted]):
             raise RuntimeError("patch map: the model's storages moved between two reloads")
+        raw = (digits + 1) * sum(view.nbytes for view in self.storages.values())
+        held = sum(_nbytes(snapshot) for read in [*passes, inverted] for snapshot in read.values())
 
         self.targets: dict[str, Target] = {}
         patterns: dict[tuple, torch.Tensor] = {}
+        threads = torch.get_num_threads()
+        torch.set_num_threads(max(threads, (os.cpu_count() or 1) // 16))
         for ptr, storage in self.storages.items():
-            src = source[ptr]
-            moved = (inverted[ptr].long() == 255 - (src & 255)) & (src < total)
-            dst, src = moved.nonzero().squeeze(1), src[moved]
-            order = src.argsort(stable=True)
-            src, dst = src[order], dst[order]
-            cuts = torch.searchsorted(src, self.bounds.to(src.device)).tolist()
-            for tensor, start, end, offset in zip(tensors, cuts[:-1], cuts[1:], self.bounds[:-1].tolist(), strict=True):
-                if end > start:
-                    self._add(tensor, storage, src[start:end] - offset, dst[start:end], patterns)
+            src = torch.zeros(storage.numel(), dtype=torch.long)
+            for digit, read in enumerate(passes):
+                src += _unpacked(read.pop(ptr)).long() << (8 * digit)
+            moved = (inverted.pop(ptr) == 255 - (src & 255)) & (src < total)
+            src, dst = _by_source(src[moved], moved.nonzero().squeeze(1), self.bounds)
+            cuts = torch.searchsorted(src, self.bounds)
+            for i in cuts.diff().nonzero().squeeze(1).tolist():
+                start, end = int(cuts[i]), int(cuts[i + 1])
+                self._add(tensors[i], storage, src[start:end] - int(self.bounds[i]), dst[start:end], patterns)
+        torch.set_num_threads(threads)
+        started.append(time.monotonic())
+        # A tensor that reaches no storage is one the loaders drop, such as another rank's experts.
+        self.dropped = {t.name for t in tensors} - self.targets.keys()
+        unpatchable = [name for name, target in self.targets.items() if target is None]
         self.targets = {name: target for name, target in self.targets.items() if target is not None}
+        left, dropped = (
+            dict(Counter(re.sub(r"\d+", "N", name) for name in names)) for names in (unpatchable, self.dropped)
+        )
+        peak = torch.cuda.max_memory_allocated(ext.device) - allocated if cuda else 0
         logger.warning(
             f"patch map: {len(self.targets)} of {len(tensors)} checkpoint tensors ({total} bytes) can be "
             f"patched, {sum(t.pattern is not None for t in self.targets.values())} of them through "
-            f"{len(patterns)} tables, after {digits + 1} passes"
+            f"{len(patterns)} tables, after {digits + 1} passes of "
+            f"{[round(end - start, 1) for start, end in zip(started, started[1:-1], strict=False)]} s and "
+            f"{round(started[-1] - started[-2], 1)} s of decoding; the build "
+            f"held {held} bytes of the {raw} read from {len(self.storages)} storages and at most {peak} bytes "
+            f"on {ext.device}; not patchable: {left}; dropped by the loaders: {dropped}"
         )
 
-    def _load(self, tensors, code) -> dict[int, torch.Tensor]:
-        """Reload the model with every tensor's bytes set to `code` of their position; the storage bytes after."""
+    def _load(self, tensors, code, pack: bool = False) -> dict:
+        """Reload the model with every tensor's bytes set to `code` of their position; the storage bytes after,
+        in host memory."""
         from vllm.model_executor.model_loader.reload import finish_reload, start_reload
 
         ext = self.ext
@@ -137,8 +199,11 @@ class PatchMap:
             start_reload(model)
         chunk, chunk_bytes = [], 0
         for tensor, offset in zip(tensors, self.bounds[:-1].tolist(), strict=True):
-            ids = torch.arange(offset, offset + tensor.nbytes, device=ext.device)
-            chunk.append((tensor.name, code(ids).to(torch.uint8).view(tensor.dtype).view(tensor.shape)))
+            data = torch.empty(tensor.nbytes, dtype=torch.uint8, device=ext.device)
+            for start in range(0, tensor.nbytes, _SLICE):
+                ids = torch.arange(offset + start, offset + min(start + _SLICE, tensor.nbytes), device=ext.device)
+                data[start : start + ids.numel()] = code(ids).to(torch.uint8)
+            chunk.append((tensor.name, data.view(tensor.dtype).view(tensor.shape)))
             chunk_bytes += tensor.nbytes
             if chunk_bytes >= _CHUNK_BYTES:
                 ext._update_weights(chunk, peft_config=None, base_sync_done=False)
@@ -146,7 +211,8 @@ class PatchMap:
         ext._update_weights(chunk, peft_config=None, base_sync_done=False)
         for model, model_config in ext._iter_all_models_with_config():
             finish_reload(model, model_config, ext.device)
-        return {ptr: view.clone() for ptr, view in _storages(self.model).items()}
+        read = {ptr: view.to("cpu", copy=True) for ptr, view in _storages(self.model, self.skip).items()}
+        return {ptr: _packed(view) for ptr, view in read.items()} if pack else read
 
     def _add(self, tensor: Stored, storage, src, dst, patterns) -> None:
         """Record the target of one checkpoint tensor; None if only part of it moved or it moved to two storages."""
@@ -158,21 +224,26 @@ class PatchMap:
             return
         base = int(dst.min())
         pattern = (dst - base).view(nbytes, copies)
-        if copies == 1 and torch.equal(pattern[:, 0], torch.arange(nbytes, device=dst.device)):
+        if copies == 1 and torch.equal(pattern[:, 0], torch.arange(nbytes)):
             pattern = None
         else:  # tensors of one shape share a table
-            key = (nbytes, copies, hashlib.blake2b(pattern.cpu().numpy().tobytes()).digest())
-            pattern = patterns.setdefault(key, pattern)
+            key = (storage.device, nbytes, copies, hashlib.blake2b(pattern.numpy()).digest())
+            if key not in patterns:
+                patterns[key] = pattern.to(storage.device)
+            pattern = patterns[key]
         self.targets[name] = Target(storage, base, pattern, nbytes)
 
     def check(self) -> None:
         """Raise if a reload since the map was built moved a storage the map writes to."""
-        if _storages(self.model).keys() != self.storages.keys():
+        if _storages(self.model, self.skip).keys() != self.storages.keys():
             raise RuntimeError("patch map: the model's storages moved since the map was built")
 
     @torch.no_grad()
     def apply(self, name: str, values: torch.Tensor, index: torch.Tensor | None = None) -> None:
-        """Write the stored `values` of a checkpoint tensor at its flat `index`, or all of it."""
+        """Write the stored `values` of a checkpoint tensor at its flat `index`, or all of it; nothing for a
+        tensor the loaders drop."""
+        if name in self.dropped:
+            return
         target = self.targets.get(name)
         if target is None:
             raise KeyError(f"patch map: {name} cannot be patched in place")
@@ -191,21 +262,25 @@ class PatchMap:
             target.storage[(target.base + dst).view(-1)] = data[:, None].expand_as(dst).reshape(-1)
 
     def digest(self) -> dict[int, torch.Tensor]:
-        """A copy of every storage byte, to compare two ways of reaching the same weights."""
-        return {ptr: view.clone() for ptr, view in self.storages.items()}
+        """A copy of every storage byte in host memory, to compare two ways of reaching the same weights."""
+        return {ptr: view.to("cpu", copy=True) for ptr, view in self.storages.items()}
 
     def differing(self, before: dict[int, torch.Tensor]) -> dict[str, int]:
         """The storage bytes that differ from a `digest`, counted per checkpoint tensor; "" counts the bytes
         no patchable tensor owns."""
-        differs = {ptr: view != before[ptr] for ptr, view in self.storages.items()}
-        counts = {"": sum(int(d.sum()) for d in differs.values())}
+        owned: dict[int, list[tuple[str, Target]]] = {}
         for name, target in self.targets.items():
-            differ = differs[target.storage.data_ptr()]
-            if target.pattern is None:
-                count = int(differ[target.base : target.base + target.nbytes].sum())
-            else:
-                count = int(differ[target.base + target.pattern].sum())
-            if count:
-                counts[name] = count
-                counts[""] -= count
+            owned.setdefault(target.storage.data_ptr(), []).append((name, target))
+        counts = {"": 0}
+        for ptr, view in self.storages.items():
+            differ = view != before[ptr].to(view.device)
+            counts[""] += int(differ.sum())
+            for name, target in owned.get(ptr, []) if differ.any() else []:
+                if target.pattern is None:
+                    count = int(differ[target.base : target.base + target.nbytes].sum())
+                else:
+                    count = int(differ[target.base + target.pattern].sum())
+                if count:
+                    counts[name] = count
+                    counts[""] -= count
         return {name: count for name, count in counts.items() if count}

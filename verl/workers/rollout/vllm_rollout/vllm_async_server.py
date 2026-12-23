@@ -621,6 +621,8 @@ class vLLMHttpServer:
                 "banned_token_ids": get_vision_placeholder_token_ids(self.model_config.processor),
             },
         )
+        if self.config.patch_sync:
+            await engine_client.collective_rpc(method="build_patch_map")
 
         build_app_sig = inspect.signature(build_app)
         supported_tasks: tuple[Any, ...] = ()
