@@ -1608,6 +1608,8 @@ class vLLMHttpServer:
             # refits update the weights in place (direct reload); sharded_rdt, LoRA, and online quant use layerwise
             os.environ.setdefault("VLLM_RELOAD_MODE", "direct")
         if self.config.patch_sync:
+            # free_cache_engine puts the engine to sleep, which takes the weights off the GPU: patches are
+            # written onto the weights the engine holds, at the addresses the patch map recorded.
             if os.environ.get("VLLM_RELOAD_MODE") != "direct" or self.config.free_cache_engine:
                 raise ValueError("rollout.patch_sync needs vLLM's direct reload and rollout.free_cache_engine=False")
             os.environ[patch_sync.PATCH_SYNC_ENV] = "1"  # read by the workers this server starts
