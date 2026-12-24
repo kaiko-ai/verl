@@ -257,6 +257,9 @@ class RolloutConfig(BaseConfig):
     enforce_eager: bool = False
     cudagraph_capture_sizes: Optional[list] = None
     free_cache_engine: bool = True
+    # vLLM: take weight patches (`<name>@patch_index`, `<name>@patch_values` entries of a weight sync) and
+    # write them in place, with no reload (vllm_rollout/patch_sync.py). The engine must keep its weights.
+    patch_sync: bool = False
     data_parallel_size: int = 1
     expert_parallel_size: int = 1
     tensor_model_parallel_size: int = 2

@@ -43,13 +43,14 @@ from verl.models.mcore.util import (
     preprocess_thd_engine,
 )
 from verl.utils.device import get_device_name
+from verl.utils.megatron.builder_provider import deepseek_v41_min_local_rows, is_deepseek_v41
 from verl.utils.megatron.router_replay_patch import RouterReplay, RouterReplayAction
 
 device_name = get_device_name()
 
 
 def _context_parallel_layout(tf_config) -> str:
-    if getattr(tf_config, "experimental_attention_variant", None) == "dsv4_hybrid":
+    if getattr(tf_config, "experimental_attention_variant", None) == "dsv4_hybrid" or is_deepseek_v41(tf_config):
         return "contiguous"
     return "zigzag"
 
@@ -196,6 +197,9 @@ def is_moe_layer(tf_config, layer_idx):
     hybrid_pattern = _hybrid_main_layer_pattern(tf_config)
     if hybrid_pattern is not None:
         return 0 <= layer_idx < len(hybrid_pattern) and hybrid_pattern[layer_idx] == "E"
+    if is_deepseek_v41(tf_config):
+        # Each block is an attention layer (even) followed by its MoE layer (odd).
+        return layer_idx % 2 == 1
 
     moe_layer_freq = getattr(tf_config, "moe_layer_freq", None)
 
@@ -247,7 +251,7 @@ def _context_parallel_layout(tf_config) -> str:
     zigzag layout doubles the alignment). Keep this in sync with
     ``MegatronEngine._get_context_parallel_layout``.
     """
-    if getattr(tf_config, "experimental_attention_variant", None) == "dsv4_hybrid":
+    if getattr(tf_config, "experimental_attention_variant", None) == "dsv4_hybrid" or is_deepseek_v41(tf_config):
         return "contiguous"
     return "zigzag"
 
@@ -357,7 +361,7 @@ def merge_router_topk_indices(
         # RECORD and REPLAY must pack exactly like the model forward
         quant_align_size = get_thd_quant_align_size(tf_config)
         cp_layout = _context_parallel_layout(tf_config)
-        min_local_rows = (
+        min_local_rows = deepseek_v41_min_local_rows(tf_config, dynamic=local_cp_size is not None) or (
             tf_config.csa_window_size
             if getattr(tf_config, "experimental_attention_variant", None) == "dsv4_hybrid"
             else None
@@ -496,7 +500,7 @@ def set_router_replay_data(
         # RECORD and REPLAY must pack exactly like the model forward
         quant_align_size = get_thd_quant_align_size(tf_config)
         cp_layout = _context_parallel_layout(tf_config)
-        min_local_rows = (
+        min_local_rows = deepseek_v41_min_local_rows(tf_config, dynamic=local_cp_size is not None) or (
             tf_config.csa_window_size
             if getattr(tf_config, "experimental_attention_variant", None) == "dsv4_hybrid"
             else None

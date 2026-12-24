@@ -295,13 +295,15 @@ def preprocess_thd_engine(
         cp_rank = mpu.get_context_parallel_rank()
     if _packed_seq_params_supports("cp_partition_mode"):
         extra_packed_args["cp_partition_mode"] = cp_layout
-    cp_layout_factor = 2 if cp_layout == "zigzag" and cp_size > 1 else 1
-    align_size = tp_size * cp_size * cp_layout_factor
+    # Zigzag ranks split every sequence, so each is padded to the split. Contiguous ranks split the
+    # packed buffer, so only its total is padded, below.
+    align_size = tp_size * (1 if cp_layout == "contiguous" else cp_size * (2 if cp_size > 1 else 1))
+    total_align = cp_size if cp_layout == "contiguous" else 1
     seqlens_in_batch = input_ids.offsets().diff()
 
     if quant_align_size is not None:
-        per_seq_align, total_align = _compute_quant_thd_align_size(align_size, quant_align_size)
-        align_size = per_seq_align
+        align_size, quant_total_align = _compute_quant_thd_align_size(align_size, quant_align_size)
+        total_align *= quant_total_align
 
     pad_size = (align_size - seqlens_in_batch % align_size) % align_size
     seqlens_in_batch_padded = seqlens_in_batch + pad_size
@@ -313,12 +315,6 @@ def preprocess_thd_engine(
 
     preprocess_for_mindspeed(input_ids, cu_seqlens_padded, seqlens_in_batch_padded, batch_size)
 
-    if quant_align_size is not None:
-        # Pad the last sequence so total length is divisible by total_align for TE
-        pad_size_last = (total_align - cu_seqlens_padded[-1] % total_align) % total_align
-        cu_seqlens_padded[-1] += pad_size_last
-        seqlens_in_batch_padded[-1] += pad_size_last
-
     if min_local_rows is not None:
         min_total_rows = cp_size * min_local_rows
         if cu_seqlens_padded[-1] < min_total_rows:
@@ -326,12 +322,15 @@ def preprocess_thd_engine(
             cu_seqlens_padded[-1] += pad_size_last
             seqlens_in_batch_padded[-1] += pad_size_last
 
+    # Pad the last sequence so that the total divides by the CP split and, for TE, by its alignment.
+    pad_size_last = -cu_seqlens_padded[-1] % total_align
+    cu_seqlens_padded[-1] += pad_size_last
+    seqlens_in_batch_padded[-1] += pad_size_last
+
     if pad_to_length_bucket is not None:
         if pad_to_length_bucket <= 0:
             raise ValueError("pad_to_length_bucket must be a positive integer")
-        total_alignment = math.lcm(pad_to_length_bucket, cp_size)
-        if quant_align_size is not None:
-            total_alignment = math.lcm(total_alignment, total_align)
+        total_alignment = math.lcm(pad_to_length_bucket, cp_size, total_align)
         pad_size_last = (-cu_seqlens_padded[-1]) % total_alignment
         cu_seqlens_padded[-1] += pad_size_last
         seqlens_in_batch_padded[-1] += pad_size_last
@@ -468,11 +467,6 @@ def preprocess_thd_engine(
         # so without this an attention variant that requires a contiguous split (DeepSeek-V4)
         # raises "DSv4 THD CP requires a contiguous CP partition." on every forward.
         extra_packed_args["cp_partition_mode"] = cp_layout
-    elif cp_layout != "zigzag" and cp_size > 1:
-        raise ValueError(
-            f"cp_layout='{cp_layout}' requires PackedSeqParams.cp_partition_mode, which this "
-            "Megatron-core version does not provide. Upgrade Megatron-core or use the zigzag layout."
-        )
 
     packed_seq_params = PackedSeqParams(
         qkv_format="thd",
