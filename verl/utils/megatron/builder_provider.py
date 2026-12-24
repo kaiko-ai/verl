@@ -46,6 +46,8 @@ def deepseek_v41_min_local_rows(tf_config, *, dynamic: bool = False) -> int | No
         return None
     if not dynamic and getattr(tf_config, "context_parallel_size", 1) <= 1:
         return None
+    # Keep in step with Megatron-Bridge: the reach and alignment DeepSeekV41Stack passes to DocumentLayout,
+    # which needs reach + alignment - 1 rows.
     ngram = tf_config.engram_max_ngram_size if getattr(tf_config, "engram_layers", None) else 1
     reach = max(tf_config.csa_window_size, ngram) - 1
     alignment = math.lcm(*(ratio for ratio in tf_config.csa_compress_ratios or [] if ratio))
@@ -63,6 +65,8 @@ def inner_layer(layer):
 
 def freeze_nested_moe_router(model):
     """``freeze_moe_router`` for decoder layers that nest their transformer layer under ``inner_layer``."""
+    # Keep in step with ``freeze_moe_router`` (Megatron-Bridge's train_utils, through verl.models.mcore.bridge):
+    # the same router and shared-expert gate parameters.
     chunks = model if isinstance(model, list) else [model]
     for chunk in chunks:
         for layer in getattr(getattr(chunk, "decoder", None), "layers", None) or []:
