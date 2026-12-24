@@ -155,9 +155,8 @@ class BucketedWeightSender:
                     "offset": offset,
                     "handle": None,
                 }
-                # copied as bytes: the bucket offset need not be aligned to the element size
-                self.buffer[offset : offset + weight.nbytes].copy_(
-                    weight.contiguous().view(-1).view(torch.uint8), non_blocking=True
+                self.buffer[offset : offset + weight.nbytes].view(dtype=weight.dtype).view(weight.shape).copy_(
+                    weight, non_blocking=True
                 )
                 offset += weight.nbytes
 
@@ -318,10 +317,7 @@ class BucketedWeightReceiver:
                         weights.append((name, tensor))
                         continue
                     size = dtype.itemsize * shape.numel()
-                    tensor = self.buffer[offset : offset + size]
-                    if offset % dtype.itemsize:
-                        tensor = tensor.clone()
-                    tensor = tensor.view(dtype=dtype).view(shape)
+                    tensor = self.buffer[offset : offset + size].view(dtype=dtype).view(shape)
                     if self.use_shm:
                         tensor = tensor.to(self.device)
                     weights.append((name, tensor))

@@ -842,7 +842,8 @@ async def merge_weight_chunks(
         # weight is small enough to fit in one bucket
         if nbytes <= bucket_size:
             assert merge_weight is None, f"Weight must be None, but got {merge_name}"
-            # a view needs the bucket offset aligned to the element size
+            # a view needs the bucket offset aligned to the element size, which the 1-byte entries of
+            # patch sync (`@patch_index` / `@patch_values`) can break
             if chunk.storage_offset() % tensor_meta.dtype.itemsize:
                 chunk = chunk.clone()
             name, weight = tensor_meta.name, chunk.view(tensor_meta.dtype).view(tensor_meta.shape)
