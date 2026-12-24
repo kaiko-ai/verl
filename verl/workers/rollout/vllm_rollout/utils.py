@@ -366,6 +366,7 @@ class vLLMColocateWorkerExtension:
         reload_context = nullcontext()
         patch_map = self._patch_map()
         patch_index: dict[str, torch.Tensor] = {}
+        reloaded: set[str] = set()
         patched = reloading = False
         before_reload = None
 
@@ -426,6 +427,7 @@ class vLLMColocateWorkerExtension:
                         patched = True
                     else:
                         whole.append((name, tensor))
+                        reloaded.add(name)
                 weights = whole
                 if weights and not reloading:
                     start_direct_reload()
@@ -505,8 +507,15 @@ class vLLMColocateWorkerExtension:
                     patch_map.check()
                 if before_reload is not None:
                     differing = patch_map.differing(before_reload)
+                    # A reload of part of the checkpoint reprocesses the modules it leaves out, so only the
+                    # tensors it delivered are compared.
+                    others = sum(count for name, count in differing.items() if name not in reloaded)
+                    differing = {name: count for name, count in differing.items() if name in reloaded}
                     total = sum(differing.values())
-                    logger.warning(f"patch sync: {total} bytes differ between the patched and the reloaded weights")
+                    logger.warning(
+                        f"patch sync: {total} bytes differ between the patched and the reloaded weights of "
+                        f"{len(reloaded)} tensors, {others} bytes in the tensors left out"
+                    )
                     if differing:
                         worst = sorted(differing.items(), key=lambda item: -item[1])[:20]
                         raise RuntimeError(f"patch sync: the patches left {total} bytes unlike a reload's: {worst}")
