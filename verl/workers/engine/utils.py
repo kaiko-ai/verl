@@ -158,6 +158,7 @@ def prepare_micro_batches(
             min_num_micro_batch=min_num_micro_batch,
             use_dynamic_bsz_balance=use_dynamic_bsz_balance,
             force_group_size=force_group_size,
+            padded=tu.get_non_tensor_data(data=data, key="padded_samples", default=False),
         )
     else:
         total_data_size = len(data)

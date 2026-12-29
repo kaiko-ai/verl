@@ -1020,6 +1020,8 @@ class MegatronEngine(BaseEngine):
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False) -> Any:
         self._distillation_use_topk_active = tu.get_non_tensor_data(data, key="distillation_use_topk", default=False)
         tu.assign_non_tensor(data, sp_size=self.engine_config.context_parallel_size)
+        # DeepSeek-V4.1's attention pads the samples of a rank to the longest one.
+        tu.assign_non_tensor(data, padded_samples=is_deepseek_v41(self.tf_config))
 
         _check_dcp_unsupported_features(self.engine_config, self.model_config, batch=data)
 
