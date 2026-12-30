@@ -379,6 +379,11 @@ class MegatronEngine(BaseEngine):
                     "DeepSeek-V4.1 context parallelism is static; dynamic_context_parallel is not supported."
                 )
             if self.engine_config.context_parallel_size > 1:
+                if not self.engine_config.use_remove_padding:
+                    raise NotImplementedError(
+                        "DeepSeek-V4.1 context parallelism needs use_remove_padding=True: padded batches are "
+                        "split zigzag, and its ranks hold consecutive slices."
+                    )
                 # A rank reads the last tokens of the rank before it, so the ranks hold consecutive slices.
                 override_transformer_config.update(
                     {"linear_cp_layout": "contiguous", "attention_cp_layout": "contiguous"}
