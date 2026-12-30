@@ -267,6 +267,7 @@ def preprocess_thd_engine(
     min_local_rows: int | None = None,
     pad_to_length_bucket: int | None = None,
     cp_layout: ContextParallelLayout = "zigzag",
+    real_seqlens: bool = False,
 ) -> tuple[torch.Tensor, PackedSeqParams, torch.Tensor | None]:
     """Pack nested THD sequences and shard their rows across CP ranks.
 
@@ -275,6 +276,9 @@ def preprocess_thd_engine(
     one consecutive interval of the *global padded THD buffer*. The latter is
     required by attention variants whose CP kernels address rows through one
     rank-local ``global_start``.
+
+    ``real_seqlens`` gives ``cu_seqlens_q`` and ``cu_seqlens_kv`` the lengths without padding, for a model
+    that tells real tokens from padding by them; the ``_padded`` fields always hold where the sequences sit.
     """
     if cp_layout not in ("zigzag", "contiguous"):
         raise ValueError(f"Unsupported context parallel layout: {cp_layout}")
@@ -468,11 +472,12 @@ def preprocess_thd_engine(
         # raises "DSv4 THD CP requires a contiguous CP partition." on every forward.
         extra_packed_args["cp_partition_mode"] = cp_layout
 
+    cu_seqlens_real = cu_seqlens if real_seqlens else cu_seqlens_padded
     packed_seq_params = PackedSeqParams(
         qkv_format="thd",
-        cu_seqlens_q=cu_seqlens_padded,
+        cu_seqlens_q=cu_seqlens_real,
         max_seqlen_q=max_seqlen_in_batch,
-        cu_seqlens_kv=cu_seqlens_padded,
+        cu_seqlens_kv=cu_seqlens_real,
         max_seqlen_kv=max_seqlen_in_batch,
         cu_seqlens_q_padded=cu_seqlens_padded,
         cu_seqlens_kv_padded=cu_seqlens_padded,

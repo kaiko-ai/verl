@@ -37,7 +37,7 @@ from torch import Tensor
 
 from verl.models.mcore.util import get_thd_quant_align_size, preprocess_thd_engine, preprocess_vlm_thd_engine
 from verl.utils.kernel.linear_cross_entropy import linear_cross_entropy
-from verl.utils.megatron.builder_provider import deepseek_v41_min_local_rows
+from verl.utils.megatron.builder_provider import deepseek_v41_min_local_rows, is_deepseek_v41
 from verl.utils.megatron_utils import unwrap_model
 from verl.utils.model import CausalLMOutputForPPO
 from verl.utils.sampling_support import log_probs_over_support_from_hidden
@@ -383,7 +383,7 @@ def fused_forward_model_engine(vision_model: bool = False):
             local_cp_size=local_cp_size,
         )
         input_ids_rmpad, packed_seq_params, _ = preprocess_thd_engine(
-            input_ids, pre_process=pre_process or vision_model, **thd_kwargs
+            input_ids, pre_process=pre_process or vision_model, real_seqlens=is_deepseek_v41(config), **thd_kwargs
         )
         attention_mask = None
         position_ids_rmpad = None
