@@ -128,6 +128,7 @@ def test_engine_hook_context_and_current_thd_arguments(monkeypatch):
     assert preprocess_calls == [
         {
             "pre_process": True,
+            "real_seqlens": False,
             "quant_align_size": 16,
             "min_local_rows": 64,
             "pad_to_length_bucket": None,

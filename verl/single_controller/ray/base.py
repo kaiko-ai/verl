@@ -38,6 +38,8 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 # OMP_NUM_THREADS for the workers of a RayWorkerGroup. Every other Ray worker keeps Ray's own default.
 TRAINING_WORKER_OMP_NUM_THREADS_ENV = "VERL_TRAINING_WORKER_OMP_NUM_THREADS"
+# Set on the driver to give the training workers, and not the rollout, expandable CUDA segments.
+TRAINING_WORKER_EXPANDABLE_SEGMENTS_ENV = "VERL_TRAINING_WORKER_EXPANDABLE_SEGMENTS"
 
 
 def get_random_string(length: int) -> str:
@@ -673,6 +675,8 @@ class RayWorkerGroup(WorkerGroup):
             env_vars.update(worker_env)
         if TRAINING_WORKER_OMP_NUM_THREADS_ENV in os.environ:
             env_vars.setdefault("OMP_NUM_THREADS", os.environ[TRAINING_WORKER_OMP_NUM_THREADS_ENV])
+        if os.environ.get(TRAINING_WORKER_EXPANDABLE_SEGMENTS_ENV) == "1":
+            env_vars.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         import re
 
         cia_name = type(ray_cls_with_init.cls).__name__

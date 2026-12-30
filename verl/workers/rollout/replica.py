@@ -50,6 +50,11 @@ def prefix_cache_salt(config: RolloutConfig, global_steps: Optional[int]) -> Opt
     return f"{config.prefix_cache_namespace}:{global_steps}"
 
 
+# Keeps the training workers' expandable_segments off the replica workers: sharing weights with the
+# expandable_segments on would then need pidfd_getfd, which our containers do not allow.
+ROLLOUT_WORKER_ENV = {"PYTORCH_CUDA_ALLOC_CONF": ""}
+
+
 class TokenOutput(BaseModel):
     token_ids: list[int]
     """response token ids"""
@@ -198,6 +203,7 @@ class RolloutReplica(ABC):
             name_prefix=name_prefix,
             use_gpu=use_gpu,
             device_name=get_device_name(),
+            worker_env=ROLLOUT_WORKER_ENV,
         )
         self.workers = worker_group.workers
         await self.launch_servers()
@@ -247,6 +253,7 @@ class RolloutReplica(ABC):
             name_prefix=name_prefix,
             use_gpu=get_platform().supports_colocated_worker_groups(),
             device_name=get_device_name(),
+            worker_env=ROLLOUT_WORKER_ENV,
         )
         self.workers = worker_group.workers
         await self.launch_servers()

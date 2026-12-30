@@ -359,3 +359,39 @@ def test_deepseek_v41_tool_parser_reads_spaced_dsml():
 
     assert content == "ok"
     assert [(call.name, call.arguments) for call in calls] == [("search", '{"q": "x"}'), ("calc", '{"x": 3}')]
+
+
+def _v41_tf_config(**overrides):
+    from types import SimpleNamespace
+
+    fields = dict(
+        csa2_index_source_layers=[0],
+        context_parallel_size=4,
+        csa_window_size=128,
+        csa_compress_ratios=[4, 0, 16, 0, 0, 0],
+        engram_layers=[2],
+        engram_max_ngram_size=4,
+    )
+    return SimpleNamespace(**{**fields, **overrides})
+
+
+def test_min_local_rows_is_the_halo_a_context_parallel_rank_sends():
+    from verl.utils.megatron.builder_provider import deepseek_v41_min_local_rows
+
+    # reach = max(window, n-gram) - 1 = 127; alignment = lcm(4, 16) = 16
+    assert deepseek_v41_min_local_rows(_v41_tf_config()) == 127 + 16 - 1
+    # without Engram layers the n-gram does not count
+    assert deepseek_v41_min_local_rows(_v41_tf_config(csa_window_size=2, engram_layers=None)) == 1 + 16 - 1
+    assert deepseek_v41_min_local_rows(_v41_tf_config(csa_window_size=2, engram_max_ngram_size=6)) == 5 + 16 - 1
+
+
+def test_min_local_rows_applies_only_with_context_parallelism_on_v41():
+    from types import SimpleNamespace
+
+    from verl.utils.megatron.builder_provider import deepseek_v41_min_local_rows
+
+    one_rank = _v41_tf_config(context_parallel_size=1)
+    assert deepseek_v41_min_local_rows(one_rank) is None
+    assert deepseek_v41_min_local_rows(one_rank, dynamic=True) == 142
+    other_model = SimpleNamespace(context_parallel_size=4, csa_window_size=128)
+    assert deepseek_v41_min_local_rows(other_model, dynamic=True) is None

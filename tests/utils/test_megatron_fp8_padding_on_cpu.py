@@ -155,6 +155,21 @@ def test_preprocess_thd_engine_mxfp8_alignment(monkeypatch):
     assert params_mxfp8.cu_seqlens_q_padded[-1] % 128 == 0
 
 
+def test_preprocess_thd_engine_real_seqlens_leave_out_the_padding(monkeypatch):
+    mcore_util = _load_mcore_util_with_stubbed_megatron(monkeypatch, cp_size=2)
+    rows = [torch.arange(100, dtype=torch.long), torch.arange(101, dtype=torch.long)]
+    input_ids = torch.nested.as_nested_tensor(rows, layout=torch.jagged)
+    packing = dict(pre_process=True, cp_layout="contiguous", min_local_rows=142)
+
+    _, real, _ = mcore_util.preprocess_thd_engine(input_ids, real_seqlens=True, **packing)
+    _, padded, _ = mcore_util.preprocess_thd_engine(input_ids, **packing)
+
+    for params in (real, padded):
+        assert params.cu_seqlens_q_padded.tolist() == params.cu_seqlens_kv_padded.tolist() == [0, 100, 284]
+    assert real.cu_seqlens_q.tolist() == real.cu_seqlens_kv.tolist() == [0, 100, 201]
+    assert padded.cu_seqlens_q.tolist() == padded.cu_seqlens_kv.tolist() == [0, 100, 284]
+
+
 # Top-k distillation packs the teacher tensors itself and asserts that they line up with the student logits,
 # which come from inputs packed with the low-precision padding.
 

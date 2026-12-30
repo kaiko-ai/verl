@@ -354,6 +354,7 @@ def rearrange_micro_batches(
     min_num_micro_batch=None,
     use_dynamic_bsz_balance=True,
     force_group_size=1,
+    padded=False,
 ):
     """
     Split a batch into micro-batches by total token count, with optional DP sync and padding.
@@ -367,6 +368,8 @@ def rearrange_micro_batches(
         min_num_micro_batch (int, optional): force at least this many splits (pads empty ones).
         use_dynamic_bsz_balance (bool, optional): balance the computational workload between micro-batches
         force_group_size (int, optional): force consecutive samples to be in the same micro-batch (for RM training).
+        padded (bool): max_token_len counts every sample as long as the longest of its micro-batch,
+            for a model that pads its samples to it.
 
     Returns:
         List[TensorDict]: the micro-batches.
@@ -450,8 +453,9 @@ def rearrange_micro_batches(
                 f"{min_num_groups} forced groups."
             )
         micro_bsz_group_idx = get_seqlen_balanced_partitions(workloads, num_micro_batches, equal_size=False)
+        partition_lens = [[group_token_lens[idx] for idx in partition] for partition in micro_bsz_group_idx]
         within_limit = all(
-            sum(group_token_lens[idx] for idx in partition) <= max_token_len for partition in micro_bsz_group_idx
+            (len(lens) * max(lens, default=0) if padded else sum(lens)) <= max_token_len for lens in partition_lens
         )
         if sync_micro_batch_count:
             within_limit_tensor = torch.tensor([int(within_limit)], device=get_device_name())

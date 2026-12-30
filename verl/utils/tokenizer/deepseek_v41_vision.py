@@ -217,8 +217,17 @@ class DeepSeekV41Processor:
     chat template (``chat_template`` is None) and uses 1D positions (no ``get_rope_index``).
     """
 
-    chat_template = None
     image_token = IMAGE_PLACEHOLDER
+
+    @property
+    def chat_template(self) -> None:
+        return None
+
+    @chat_template.setter
+    def chat_template(self, value: Any) -> None:
+        # HFModelConfig copies the tokenizer's template onto a processor that has none; this processor
+        # renders no prompts, and callers read None as "has no apply_chat_template".
+        del value
 
     def __init__(self, tokenizer: Any, image_processor: DeepSeekV41ImageProcessor, image_token_id: int | None = None):
         self.tokenizer = tokenizer
@@ -228,6 +237,10 @@ class DeepSeekV41Processor:
         if image_token_id is None:
             raise ValueError(f"DeepSeek-V4.1 tokenizer has no {IMAGE_PLACEHOLDER!r} token")
         self.image_token_id = int(image_token_id)
+
+    def save_pretrained(self, save_directory: str, **kwargs: Any) -> Any:
+        """Save the tokenizer; the image settings are the model config's ``vision_config``."""
+        return self.tokenizer.save_pretrained(save_directory, **kwargs)
 
     @classmethod
     def from_config_dict(cls, config: dict[str, Any], tokenizer: Any) -> DeepSeekV41Processor:

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import faulthandler
 import logging
 import os
 
@@ -34,6 +35,9 @@ from .reward_model import RewardModelManager
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+# A worker whose event loop is blocked this long dumps every thread's stack and exits.
+STALL_SECONDS = 600
 
 
 def migrate_legacy_reward_impl(config):
@@ -116,6 +120,7 @@ class RewardLoopWorker:
         self.reward_router_address = reward_router_address
         self._init_reward_fn()
         self.loop = get_event_loop()
+        self._stall_watchdog = None
 
     def _init_reward_fn(self):
         input_tokenizer_path = self.config.actor_rollout_ref.model.tokenizer_path
@@ -142,7 +147,16 @@ class RewardLoopWorker:
         outputs = await asyncio.gather(*tasks)
         return outputs
 
+    async def _watch_for_stall(self):
+        # faulthandler's timer needs neither the event loop nor the GIL, so it still fires when a
+        # scorer blocks the whole process; Ray then restarts the actor (max_restarts).
+        while True:
+            faulthandler.dump_traceback_later(STALL_SECONDS, exit=True)
+            await asyncio.sleep(STALL_SECONDS / 10)
+
     async def compute_score(self, data: DataProto) -> dict:
+        if self._stall_watchdog is None:
+            self._stall_watchdog = asyncio.create_task(self._watch_for_stall())
         if self.config.reward.custom_reward_function.path is not None:
             # directly use user-customized reward function
             return await self.reward_manager.run_single(data)
@@ -338,6 +352,7 @@ class RewardLoopManager:
             self.reward_loop_workers.append(
                 self.reward_loop_workers_class.options(
                     name=f"reward_loop_worker_{i}",
+                    max_restarts=-1,
                     scheduling_strategy=ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
                         node_id=node_id,
                         soft=True,

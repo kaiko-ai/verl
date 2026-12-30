@@ -284,8 +284,8 @@ def test_preprocess_thd_engine_preserves_1d_zigzag_roll_alignment(monkeypatch, c
 @pytest.mark.parametrize(
     ("cp_rank", "expected_ids", "expected_positions"),
     [
-        (0, [10, 11, 12, 13, 14], [0, 1, 2, 3, 4]),
-        (1, [0, 20, 21, 22, 0], [0, 0, 1, 2, 0]),
+        (0, [10, 11, 12, 13], [0, 1, 2, 3]),
+        (1, [14, 20, 21, 0], [4, 0, 1, 0]),
     ],
 )
 def test_preprocess_thd_engine_contiguous_uses_global_packed_intervals(
@@ -295,7 +295,7 @@ def test_preprocess_thd_engine_contiguous_uses_global_packed_intervals(
     input_ids = _nested_tensor(
         [
             torch.tensor([10, 11, 12, 13, 14], dtype=torch.long),
-            torch.tensor([20, 21, 22], dtype=torch.long),
+            torch.tensor([20, 21], dtype=torch.long),
         ]
     )
 
@@ -304,9 +304,8 @@ def test_preprocess_thd_engine_contiguous_uses_global_packed_intervals(
         cp_layout="contiguous",
     )
 
-    assert packed_seq_params.cu_seqlens_q_padded.tolist() == [0, 6, 10]
-    # A zigzag-only factor of two would incorrectly pad these rows to 8 and 4.
-    assert packed_seq_params.cu_seqlens_q_padded.tolist() != [0, 8, 12]
+    # No sequence is padded to the split; only the total is, from 7 to 8.
+    assert packed_seq_params.cu_seqlens_q_padded.tolist() == [0, 5, 8]
     torch.testing.assert_close(local_ids[0], torch.tensor(expected_ids, dtype=torch.long))
     torch.testing.assert_close(local_positions[0], torch.tensor(expected_positions, dtype=torch.long))
 
@@ -347,8 +346,8 @@ def test_postprocess_thd_engine_contiguous_inverts_global_intervals(monkeypatch)
     )
     _, packed_seq_params, _ = mcore_util.preprocess_thd_engine(input_ids, cp_layout="contiguous")
     rank_outputs = [
-        torch.tensor([[[100, 0], [101, 0], [102, 0], [103, 0], [104, 0]]], dtype=torch.float32)[..., 0],
-        torch.tensor([[[105, 0], [106, 0], [107, 0], [108, 0], [109, 0]]], dtype=torch.float32)[..., 0],
+        torch.tensor([[[100, 0], [101, 0], [102, 0], [103, 0]]], dtype=torch.float32)[..., 0],
+        torch.tensor([[[104, 0], [105, 0], [106, 0], [107, 0]]], dtype=torch.float32)[..., 0],
     ]
     assert not rank_outputs[0].is_contiguous()
 
@@ -370,7 +369,7 @@ def test_postprocess_thd_engine_contiguous_inverts_global_intervals(monkeypatch)
     )
 
     torch.testing.assert_close(restored[0], torch.tensor([100, 101, 102, 103, 104], dtype=torch.float32))
-    torch.testing.assert_close(restored[1], torch.tensor([106, 107, 108], dtype=torch.float32))
+    torch.testing.assert_close(restored[1], torch.tensor([105, 106, 107], dtype=torch.float32))
 
 
 def test_postprocess_thd_engine_rejects_unknown_cp_layout(monkeypatch):
