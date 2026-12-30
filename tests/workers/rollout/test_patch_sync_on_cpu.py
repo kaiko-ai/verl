@@ -149,3 +149,14 @@ def test_patches_and_a_reload_leave_the_same_bytes(patch_sync):
     assert patch_map.differing(patched) == {"c": 2, "": 1}
     with pytest.raises(KeyError):
         patch_map.apply("e", torch.zeros(8, dtype=torch.uint8))
+
+
+def test_a_patch_index_past_its_tensor_raises(patch_sync):
+    patch_map = patch_sync.PatchMap(_Ext(), _tensors(patch_sync), skip=lambda name: name == _ENGRAM)
+    storage = torch.zeros(32, dtype=torch.uint8)  # the 16 bytes of "a", then a neighbour
+    patch_map.targets["a"] = patch_sync.Target(storage, 0, None, 16)
+
+    with pytest.raises(IndexError):
+        patch_map.apply("a", torch.ones(1, dtype=torch.float16), torch.tensor([8]))
+
+    assert not storage.any()

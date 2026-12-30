@@ -285,7 +285,8 @@ class PatchMap:
         if src.numel() != data.numel():
             raise ValueError(f"patch map: {name} got {data.numel()} bytes for {src.numel()}")
         if target.pattern is None:
-            target.storage[target.base + src] = data
+            # A view of the tensor's own bytes: an index past them raises and cannot reach its neighbour.
+            target.storage.narrow(0, target.base, target.nbytes)[src] = data
         else:
             dst = target.pattern[src]
             target.storage[(target.base + dst).view(-1)] = data[:, None].expand_as(dst).reshape(-1)
