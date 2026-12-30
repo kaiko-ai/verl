@@ -508,7 +508,8 @@ class vLLMColocateWorkerExtension:
                 if before_reload is not None:
                     differing = patch_map.differing(before_reload)
                     # A reload of part of the checkpoint reprocesses the modules it leaves out, so only the
-                    # tensors it delivered are compared.
+                    # tensors it delivered are compared. Nothing restores those modules: the model must not
+                    # serve after such a reload, which is for a run that ends with it.
                     others = sum(count for name, count in differing.items() if name not in reloaded)
                     differing = {name: count for name, count in differing.items() if name in reloaded}
                     total = sum(differing.values())
