@@ -368,12 +368,16 @@ class MegatronEngine(BaseEngine):
         self.provider = None
         from verl.models.mcore.bridge import AutoBridge
 
+        builder_only = getattr(self.model_config.hf_config, "model_type", None) in BUILDER_ONLY_MODEL_TYPES
         # Use Megatron-Bridge to convert HF config to Megatron config
         bridge = AutoBridge.from_hf_pretrained(
-            self.model_config.local_path, trust_remote_code=self.model_config.trust_remote_code
+            self.model_config.local_path,
+            trust_remote_code=self.model_config.trust_remote_code,
+            # DeepSeek-V4.1 trains as a language model: with its vision tower Megatron-Bridge allows no CP > 1.
+            **({"text_only": True} if builder_only else {}),
         )
         # Get Megatron provider and configure it
-        if getattr(self.model_config.hf_config, "model_type", None) in BUILDER_ONLY_MODEL_TYPES:
+        if builder_only:
             if self.engine_config.dynamic_context_parallel:
                 raise NotImplementedError(
                     "DeepSeek-V4.1 context parallelism is static; dynamic_context_parallel is not supported."
